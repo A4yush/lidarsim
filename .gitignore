@@ -1,0 +1,8 @@
+build/
+out/
+out*/
+.vs/
+*.ply
+CppProperties.json
+task.vs.json
+launch.vs.json
