@@ -1,5 +1,7 @@
 #include "lidar.h"
 
+#include "rng.h"
+
 #include <algorithm>
 #include <thread>
 
@@ -50,30 +52,6 @@ bool SensorModel::byName(const std::string& name, SensorModel& out) {
     return true;
 }
 
-// ---------------------------------------------------------------- RNG (splitmix64)
-namespace {
-struct Rng {
-    uint64_t s;
-    explicit Rng(uint64_t seed) : s(seed) {}
-    uint64_t next() {
-        uint64_t z = (s += 0x9E3779B97F4A7C15ULL);
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-        return z ^ (z >> 31);
-    }
-    float uniform() { return (next() >> 40) * (1.0f / 16777216.0f); }  // [0,1)
-    float gauss() {
-        float u1 = std::max(uniform(), 1e-7f), u2 = uniform();
-        return std::sqrt(-2.0f * std::log(u1)) * std::cos(2.0f * kPi * u2);
-    }
-};
-
-uint64_t mix(uint64_t a, uint64_t b) {
-    Rng r(a * 0x9E3779B97F4A7C15ULL ^ (b + 0x632BE59BD9B4E019ULL));
-    return r.next();
-}
-}  // namespace
-
 // ---------------------------------------------------------------- scan
 std::vector<Point> scan(const Scene& scene, const SensorModel& model, const Pose& pose,
                         const ScanOptions& opt) {
@@ -101,7 +79,7 @@ std::vector<Point> scan(const Scene& scene, const SensorModel& model, const Pose
         out.reserve(static_cast<size_t>(a1 - a0) * nCh);
         for (int a = a0; a < a1; ++a) {
             // Per-firing RNG => result independent of how steps are split among threads.
-            Rng rng(mix(mix(opt.seed, static_cast<uint64_t>(opt.frame) * 256 + opt.sensorId),
+            Rng rng(mixSeed(mixSeed(opt.seed, static_cast<uint64_t>(opt.frame) * 256 + opt.sensorId),
                         static_cast<uint64_t>(a)));
             float az = 2.0f * kPi * a / nAz;
             float ca = std::cos(az), sa = std::sin(az);

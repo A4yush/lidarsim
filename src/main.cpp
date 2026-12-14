@@ -1,7 +1,10 @@
 // lidarsim - command line front end.
 //   lidarsim --demo v2x [options]       built-in cooperative perception scenario (ego + oncoming car + RSU)
+//   lidarsim --demo v2x --sweep         same, plus a bandwidth x voxel-size sweep (sweep.csv)
 //   lidarsim --obj scene.obj [options]  single scan of an OBJ scene
 // See DOCS.md for all options.
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -13,11 +16,12 @@
 #include "io.h"
 #include "lidar.h"
 #include "scene.h"
+#include "v2x.h"
 
 using namespace lidarsim;
 namespace fs = std::filesystem;
 
-static const char* kVersion = "0.2.0";
+static const char* kVersion = "0.3.0";
 
 // ---------------------------------------------------------------- tiny CLI parser
 struct Args {
@@ -41,6 +45,13 @@ struct Args {
         return (it != kv.end() && !it->second.empty()) ? std::strtof(it->second[0].c_str(), nullptr) : d;
     }
     int integer(const std::string& k, int d) const { return static_cast<int>(num(k, static_cast<float>(d))); }
+    std::vector<float> list(const std::string& k, std::vector<float> d) const {
+        auto it = kv.find(k);
+        if (it == kv.end() || it->second.empty()) return d;
+        std::vector<float> v;
+        for (auto& s : it->second) v.push_back(std::strtof(s.c_str(), nullptr));
+        return v;
+    }
 };
 
 static void usage() {
@@ -50,7 +61,12 @@ static void usage() {
         "  --sensor vlp16|hdl32e|hdl64e   --range m   --noise m   --dropout p\n"
         "  --frames N   --speed m/s   --seed S   --threads T   --roi m   --out dir\n"
         "  --local      write per-sensor files in the sensor frame\n"
-        "  --distort    sensor moves during the sweep; write the uncorrected (naive) cloud\n",
+        "  --distort    sensor moves during the sweep; write the uncorrected (naive) cloud\n"
+        "  V2X layer:\n"
+        "  --voxel m (0.3)  --bandwidth Mbps (20)  --latency ms (10)  --jitter ms (3)  --loss p (0.001)\n"
+        "  --deadline ms (100)  --bytes-per-point B (7)  --net-seed S (1)\n"
+        "  --detect-min N (10)  --detect-voxel m (0.3; 0 = count raw points)\n"
+        "  --sweep [--bw 2 5 10 ...] [--voxels 0 0.2 0.5 ...] [--runs N (10)]\n",
         kVersion);
 }
 
@@ -65,6 +81,22 @@ static SensorModel makeModel(const Args& a) {
     if (a.has("noise")) m.rangeNoiseSigma = a.num("noise", m.rangeNoiseSigma);
     if (a.has("dropout")) m.dropout = a.num("dropout", m.dropout);
     return m;
+}
+
+static V2XConfig makeV2X(const Args& a) {
+    V2XConfig c;
+    c.voxel = a.num("voxel", 0.3f);
+    c.link.bandwidthMbps = a.num("bandwidth", 20.0f);
+    c.link.latencyMs = a.num("latency", 10.0f);
+    c.link.jitterMs = a.num("jitter", 3.0f);
+    c.link.lossPerPacket = a.num("loss", 0.001f);
+    c.link.deadlineMs = a.num("deadline", 100.0f);
+    c.payload.bytesPerPoint = a.integer("bytes-per-point", 7);
+    c.detectMin = a.integer("detect-min", 10);
+    c.detectVoxel = a.num("detect-voxel", 0.3f);
+    c.roi = a.num("roi", 60.0f);
+    c.seed = static_cast<uint64_t>(a.integer("net-seed", 1));
+    return c;
 }
 
 // ---------------------------------------------------------------- V2X demo scene
@@ -84,6 +116,16 @@ struct DemoWorld {
     DemoMaterials mat{};
     std::vector<Annotation> statics;  // parked cars and the truck
     int truckInstance = -1;
+    int egoId = -1, v2Id = -1, rsuId = -1;
+};
+
+// Everything produced for one frame; kept in memory so the V2X layer can be evaluated many times.
+struct FrameData {
+    int frame = 0;
+    float time = 0;
+    Pose poses[3];
+    std::vector<Point> cloud[3];  // ego, v2, rsu
+    std::vector<Annotation> ann;
 };
 
 void buildStaticDemo(Scene& s, DemoWorld& w) {
@@ -132,11 +174,6 @@ std::vector<Triangle> carTris(Vec3 pos, float yawDeg, int material) {
     return t;
 }
 
-uint64_t voxelKey(Vec3 p, float size) {
-    auto q = [&](float v) { return static_cast<uint64_t>(static_cast<int64_t>(std::floor(v / size)) + (1 << 20)) & 0x1FFFFF; };
-    return (q(p.x) << 42) | (q(p.y) << 21) | q(p.z);
-}
-
 size_t roiVoxels(const std::vector<const std::vector<Point>*>& clouds, Vec3 centre, float roi, float vox) {
     std::unordered_set<uint64_t> set;
     for (auto* c : clouds)
@@ -154,11 +191,19 @@ void applyNaiveWorld(std::vector<Point>& pts, const Pose& startPose) {
     for (Point& p : pts) p.world = startPose.position + R * p.local;
 }
 
+std::vector<ObjectInfo> buildObjects(const FrameData& fd) {
+    std::vector<ObjectInfo> objs;
+    for (const Annotation& an : fd.ann)
+        if (an.name != "ego_car") objs.push_back({an.instance, an.name, an.cls, an.center});
+    return objs;
+}
+
 }  // namespace
 
-static int runDemo(const Args& a) {
-    SensorModel model = makeModel(a);
-    const int frames = a.integer("frames", 20);
+// Scans the demo scenario frame by frame, writes the ground truth files and (optionally) the PLY clouds.
+static int generateDemo(const Args& a, const SensorModel& model, const fs::path& out, bool writePly,
+                        DemoWorld& world, std::vector<FrameData>& frames) {
+    const int nFrames = a.integer("frames", 20);
     const float speed = a.num("speed", 8.0f);
     const float roi = a.num("roi", 60.0f);
     const float vox = 0.5f;
@@ -167,14 +212,15 @@ static int runDemo(const Args& a) {
     ScanOptions opt;
     opt.seed = static_cast<uint64_t>(a.integer("seed", 1));
     opt.threads = a.integer("threads", 0);
-    fs::path out = a.str("out", "out");
     fs::create_directories(out);
 
     Scene scene;
-    DemoWorld world;
     buildStaticDemo(scene, world);
     const DemoMaterials& mat = world.mat;
-    const int egoId = scene.newInstance(), v2Id = scene.newInstance(), rsuId = scene.newInstance();
+    world.egoId = scene.newInstance();
+    world.v2Id = scene.newInstance();
+    world.rsuId = scene.newInstance();
+    const int egoId = world.egoId, v2Id = world.v2Id, rsuId = world.rsuId;
 
     FILE* stats = std::fopen((out / "stats.csv").string().c_str(), "w");
     FILE* poses = std::fopen((out / "poses.csv").string().c_str(), "w");
@@ -197,7 +243,7 @@ static int runDemo(const Args& a) {
     std::fprintf(info,
                  "lidarsim %s\nscenario v2x\nsensor %s\nrays_per_frame %d\nframes %d\nspeed_mps %.2f\n"
                  "seed %llu\ndistort %d\nroi_m %.1f\nvoxel_m %.2f\n",
-                 kVersion, model.name.c_str(), model.raysPerFrame(), frames, speed,
+                 kVersion, model.name.c_str(), model.raysPerFrame(), nFrames, speed,
                  static_cast<unsigned long long>(opt.seed), distort ? 1 : 0, roi, vox);
     std::fclose(info);
 
@@ -205,9 +251,14 @@ static int runDemo(const Args& a) {
     const char* names[3] = {"ego", "v2", "rsu"};
     const char* srcNames[4] = {"ego", "v2", "rsu", "merged"};
     double totalRays = 0, totalScanSec = 0;
+    frames.clear();
+    frames.reserve(static_cast<size_t>(nFrames));
 
-    for (int f = 0; f < frames; ++f) {
-        float t = f * dt;
+    for (int f = 0; f < nFrames; ++f) {
+        FrameData fd;
+        fd.frame = f;
+        fd.time = f * dt;
+        float t = fd.time;
         Pose ego{{-40.0f + speed * t, -3.5f, 1.9f}, 0, 0, 0};
         Pose v2{{60.0f - speed * t, 3.5f, 1.9f}, 180, 0, 0};
         Pose rsu{{10.0f, 7.5f, 5.5f}, 0, 0, 0};
@@ -220,9 +271,10 @@ static int runDemo(const Args& a) {
         Scene::addBox(pole, {rsu.position.x, rsu.position.y, 2.75f}, {0.3f, 0.3f, 5.5f}, 0, mat.pole);
         scene.addDynamic(std::move(pole), rsuId);
 
-        Pose sensorPoses[3] = {ego, v2, rsu};
+        fd.poses[0] = ego;
+        fd.poses[1] = v2;
+        fd.poses[2] = rsu;
         int ignore[3] = {egoId, v2Id, rsuId};
-        std::vector<Point> cloud[3];
 
         auto t0 = std::chrono::steady_clock::now();
         for (int s = 0; s < 3; ++s) {
@@ -230,39 +282,43 @@ static int runDemo(const Args& a) {
             opt.sensorId = s;
             opt.ignoreObject = ignore[s];
             opt.velocity = vel[s];
-            cloud[s] = scan(scene, model, sensorPoses[s], opt);
-            if (distort) applyNaiveWorld(cloud[s], sensorPoses[s]);
+            fd.cloud[s] = scan(scene, model, fd.poses[s], opt);
+            if (distort) applyNaiveWorld(fd.cloud[s], fd.poses[s]);
         }
         auto t1 = std::chrono::steady_clock::now();
         totalScanSec += std::chrono::duration<double>(t1 - t0).count();
         totalRays += 3.0 * model.raysPerFrame();
 
-        // Merge into the world frame (what a cooperative receiver would hold after fusion).
+        // Ideal merge in the world frame (no network): the upper bound a cooperative receiver could reach.
         std::vector<Point> merged;
-        for (int s = 0; s < 3; ++s) merged.insert(merged.end(), cloud[s].begin(), cloud[s].end());
+        for (int s = 0; s < 3; ++s) merged.insert(merged.end(), fd.cloud[s].begin(), fd.cloud[s].end());
 
         char fn[64];
         for (int s = 0; s < 3; ++s) {
-            std::snprintf(fn, sizeof fn, "frame_%04d_%s.ply", f, names[s]);
-            writePLY((out / fn).string(), cloud[s], local);
-            const Pose& p = sensorPoses[s];
+            if (writePly) {
+                std::snprintf(fn, sizeof fn, "frame_%04d_%s.ply", f, names[s]);
+                writePLY((out / fn).string(), fd.cloud[s], local);
+            }
+            const Pose& p = fd.poses[s];
             std::fprintf(poses, "%d,%d,%s,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f\n", f, s, names[s], p.position.x,
                          p.position.y, p.position.z, p.yawDeg, p.pitchDeg, p.rollDeg);
         }
-        std::snprintf(fn, sizeof fn, "frame_%04d_merged.ply", f);
-        writePLY((out / fn).string(), merged, false);
+        if (writePly) {
+            std::snprintf(fn, sizeof fn, "frame_%04d_merged.ply", f);
+            writePLY((out / fn).string(), merged, false);
+        }
 
         // ---- ground truth: boxes of annotated objects and how many points each source got on them
-        std::vector<Annotation> ann = world.statics;
-        ann.push_back({egoId, "ego_car", "car", {ego.position.x, ego.position.y, 0.85f}, {4.5f, 1.8f, 1.7f}, ego.yawDeg});
-        ann.push_back({v2Id, "oncoming_car", "car", {v2.position.x, v2.position.y, 0.85f}, {4.5f, 1.8f, 1.7f}, v2.yawDeg});
+        fd.ann = world.statics;
+        fd.ann.push_back({egoId, "ego_car", "car", {ego.position.x, ego.position.y, 0.85f}, {4.5f, 1.8f, 1.7f}, ego.yawDeg});
+        fd.ann.push_back({v2Id, "oncoming_car", "car", {v2.position.x, v2.position.y, 0.85f}, {4.5f, 1.8f, 1.7f}, v2.yawDeg});
         std::map<int, size_t> cnt[4];
         for (int s = 0; s < 3; ++s)
-            for (const Point& p : cloud[s]) {
+            for (const Point& p : fd.cloud[s]) {
                 cnt[s][p.instance]++;
                 cnt[3][p.instance]++;
             }
-        for (const Annotation& an : ann) {
+        for (const Annotation& an : fd.ann) {
             std::fprintf(gt, "%d,%d,%s,%s,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,%.1f\n", f, an.instance, an.name.c_str(),
                          an.cls.c_str(), an.center.x, an.center.y, an.center.z, an.size.x, an.size.y, an.size.z,
                          an.yawDeg);
@@ -280,24 +336,191 @@ static int runDemo(const Args& a) {
             double mbps = bytes * 8.0 * model.rateHz / 1e6;
             std::fprintf(stats, "%d,%.3f,%s,%zu,%zu,%.3f,%zu\n", f, t, src, n, bytes, mbps, vx);
         };
-        for (int s = 0; s < 3; ++s) row(names[s], cloud[s].size(), roiVoxels({&cloud[s]}, centre, roi, vox));
-        size_t egoVox = roiVoxels({&cloud[0]}, centre, roi, vox);
-        size_t mergedVox = roiVoxels({&cloud[0], &cloud[1], &cloud[2]}, centre, roi, vox);
+        for (int s = 0; s < 3; ++s) row(names[s], fd.cloud[s].size(), roiVoxels({&fd.cloud[s]}, centre, roi, vox));
+        size_t egoVox = roiVoxels({&fd.cloud[0]}, centre, roi, vox);
+        size_t mergedVox = roiVoxels({&fd.cloud[0], &fd.cloud[1], &fd.cloud[2]}, centre, roi, vox);
         row("merged", merged.size(), mergedVox);
 
         std::printf("frame %3d  pts ego %5zu v2 %5zu rsu %5zu | ROI voxels ego %zu -> merged %zu (%+.1f%%) | truck pts ego %zu -> merged %zu\n",
-                    f, cloud[0].size(), cloud[1].size(), cloud[2].size(), egoVox, mergedVox,
+                    f, fd.cloud[0].size(), fd.cloud[1].size(), fd.cloud[2].size(), egoVox, mergedVox,
                     100.0 * (static_cast<double>(mergedVox) / std::max<size_t>(egoVox, 1) - 1.0),
                     cnt[0][world.truckInstance], cnt[3][world.truckInstance]);
+        frames.push_back(std::move(fd));
     }
     std::fclose(stats);
     std::fclose(poses);
     std::fclose(gt);
     std::fclose(vis);
-    std::printf("\nsensor: %s (%d rays/frame)  distort: %s  scan time %.2f s  = %.2f M rays/s\nwrote %s\n",
+    std::printf("\nsensor: %s (%d rays/frame)  distort: %s  scan time %.2f s  = %.2f M rays/s\n",
                 model.name.c_str(), model.raysPerFrame(), distort ? "on" : "off", totalScanSec,
-                totalRays / totalScanSec / 1e6, out.string().c_str());
+                totalRays / totalScanSec / 1e6);
     return 0;
+}
+
+static void appendRunInfo(const fs::path& out, const V2XConfig& c) {
+    FILE* info = std::fopen((out / "run_info.txt").string().c_str(), "a");
+    if (!info) return;
+    std::fprintf(info,
+                 "v2x_voxel_m %.2f\nv2x_bandwidth_mbps %.1f\nv2x_latency_ms %.1f\nv2x_jitter_ms %.1f\n"
+                 "v2x_loss_per_packet %.4f\nv2x_deadline_ms %.1f\nv2x_bytes_per_point %d\nv2x_detect_min %d\nv2x_detect_voxel_m %.2f\n"
+                 "v2x_net_seed %llu\n",
+                 c.voxel, c.link.bandwidthMbps, c.link.latencyMs, c.link.jitterMs, c.link.lossPerPacket,
+                 c.link.deadlineMs, c.payload.bytesPerPoint, c.detectMin, c.detectVoxel, static_cast<unsigned long long>(c.seed));
+    std::fclose(info);
+}
+
+// Evaluates the V2X layer for every frame with one configuration and writes v2x.csv + fused clouds.
+static int runV2X(const std::vector<FrameData>& frames, const SensorModel& model, const V2XConfig& cfg,
+                  const fs::path& out, bool writePly) {
+    FILE* f = std::fopen((out / "v2x.csv").string().c_str(), "w");
+    if (!f) return 1;
+    std::fprintf(f,
+                 "frame,objects,det_ego,det_early,det_late,det_ideal,recall_ego,recall_early,recall_late,"
+                 "recall_ideal,early_bytes,early_mbps,early_usable,late_bytes,late_kbps,late_usable,mean_latency_ms\n");
+    std::printf("\nV2X layer: voxel %.2f m, link %.0f Mbps, latency %.0f+%.0f ms, loss %.4f/packet, deadline %.0f ms\n"
+                "detection proxy: >= %d %s\n",
+                cfg.voxel, cfg.link.bandwidthMbps, cfg.link.latencyMs, cfg.link.jitterMs, cfg.link.lossPerPacket,
+                cfg.link.deadlineMs, cfg.detectMin,
+                cfg.detectVoxel > 0 ? "occupied detection voxels per object" : "lidar points per object");
+    for (const FrameData& fd : frames) {
+        FrameInput in;
+        in.frame = fd.frame;
+        in.egoPos = fd.poses[0].position;
+        in.ego = &fd.cloud[0];
+        in.senders.push_back(&fd.cloud[1]);
+        in.senders.push_back(&fd.cloud[2]);
+        in.objects = buildObjects(fd);
+        V2XResult r = evaluateFrame(in, cfg, writePly);
+        if (writePly) {
+            char fn[64];
+            std::snprintf(fn, sizeof fn, "frame_%04d_fused.ply", fd.frame);
+            writePLY((out / fn).string(), r.fused, false);
+        }
+        auto rec = [&](int d) { return r.objects ? static_cast<double>(d) / r.objects : 0.0; };
+        double earlyMbps = r.earlyBytes * 8.0 * model.rateHz / 1e6;
+        double lateKbps = r.lateBytes * 8.0 * model.rateHz / 1e3;
+        std::fprintf(f, "%d,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%zu,%.3f,%d,%zu,%.2f,%d,%.1f\n", fd.frame, r.objects,
+                     r.detEgo, r.detEarly, r.detLate, r.detIdeal, rec(r.detEgo), rec(r.detEarly), rec(r.detLate),
+                     rec(r.detIdeal), r.earlyBytes, earlyMbps, r.earlyUsable, r.lateBytes, lateKbps, r.lateUsable,
+                     r.meanLatencyMs);
+        std::printf("frame %3d  objects %2d | detected ego %2d early %2d late %2d ideal %2d | early %.1f Mbps (%d/%d on time) late %.0f kbps\n",
+                    fd.frame, r.objects, r.detEgo, r.detEarly, r.detLate, r.detIdeal, earlyMbps, r.earlyUsable,
+                    r.earlySent, lateKbps);
+    }
+    std::fclose(f);
+    appendRunInfo(out, cfg);
+    return 0;
+}
+
+// Grid over voxel size x bandwidth, repeated with different network seeds. The lidar frames are generated once.
+static int runSweep(const std::vector<FrameData>& frames, const SensorModel& model, const Args& a,
+                    const fs::path& out) {
+    std::vector<float> bws = a.list("bw", {2, 5, 10, 20, 50, 100});
+    std::vector<float> voxels = a.list("voxels", {0, 0.2f, 0.5f, 1.0f});
+    const int runs = std::max(1, a.integer("runs", 10));
+    V2XConfig base = makeV2X(a);
+
+    std::vector<std::vector<ObjectInfo>> objects;
+    for (const FrameData& fd : frames) objects.push_back(buildObjects(fd));
+
+    // Evidence of the full-resolution clouds does not depend on the sweep parameters: compute it once.
+    std::vector<Evidence> egoEv(frames.size());
+    std::vector<std::array<Evidence, 2>> sendEv(frames.size());
+    for (size_t i = 0; i < frames.size(); ++i) {
+        egoEv[i] = buildEvidence(frames[i].cloud[0], base.detectVoxel, 0);
+        for (int s = 0; s < 2; ++s) sendEv[i][s] = buildEvidence(frames[i].cloud[1 + s], base.detectVoxel, s + 1);
+    }
+
+    FILE* sw = std::fopen((out / "sweep.csv").string().c_str(), "w");
+    if (!sw) return 1;
+    std::fprintf(sw,
+                 "voxel_m,bandwidth_mbps,runs,frames,recall_ego,recall_early,recall_late,recall_ideal,"
+                 "early_mbps,early_usable,late_usable,mean_latency_ms\n");
+    std::printf("\nSweep: %zu voxel sizes x %zu bandwidths x %d runs x %zu frames (loss %.4f/packet, deadline %.0f ms)\n",
+                voxels.size(), bws.size(), runs, frames.size(), base.link.lossPerPacket, base.link.deadlineMs);
+    std::printf("%7s %8s | %6s %6s %6s %6s | %9s %8s\n", "voxel", "bw Mbps", "ego", "early", "late", "ideal",
+                "early Mbps", "on time");
+
+    for (float v : voxels) {
+        std::vector<std::array<std::vector<Point>, 2>> down(frames.size());
+        std::vector<std::array<Evidence, 2>> downEv(frames.size());
+        for (size_t i = 0; i < frames.size(); ++i)
+            for (int s = 0; s < 2; ++s) {
+                down[i][s] = voxelDownsample(frames[i].cloud[1 + s], v);
+                downEv[i][s] = buildEvidence(down[i][s], base.detectVoxel, s + 1);
+            }
+        for (float bw : bws) {
+            double sEgo = 0, sEarly = 0, sLate = 0, sIdeal = 0, sBytes = 0, sLat = 0;
+            double usableE = 0, sentE = 0, usableL = 0, sentL = 0;
+            long nRec = 0, nAll = 0;
+            for (int r = 0; r < runs; ++r) {
+                V2XConfig cfg = base;
+                cfg.voxel = v;
+                cfg.link.bandwidthMbps = bw;
+                cfg.seed = base.seed + static_cast<uint64_t>(r);
+                for (size_t i = 0; i < frames.size(); ++i) {
+                    FrameInput in;
+                    in.frame = frames[i].frame;
+                    in.egoPos = frames[i].poses[0].position;
+                    in.ego = &frames[i].cloud[0];
+                    in.senders.push_back(&frames[i].cloud[1]);
+                    in.senders.push_back(&frames[i].cloud[2]);
+                    in.sendersDown.push_back(&down[i][0]);
+                    in.sendersDown.push_back(&down[i][1]);
+                    in.egoEvidence = &egoEv[i];
+                    in.sendersEvidence.push_back(&sendEv[i][0]);
+                    in.sendersEvidence.push_back(&sendEv[i][1]);
+                    in.sendersDownEvidence.push_back(&downEv[i][0]);
+                    in.sendersDownEvidence.push_back(&downEv[i][1]);
+                    in.objects = objects[i];
+                    V2XResult res = evaluateFrame(in, cfg, false);
+                    ++nAll;
+                    sBytes += static_cast<double>(res.earlyBytes);
+                    sLat += res.meanLatencyMs;
+                    usableE += res.earlyUsable;
+                    sentE += res.earlySent;
+                    usableL += res.lateUsable;
+                    sentL += res.lateSent;
+                    if (res.objects > 0) {
+                        ++nRec;
+                        sEgo += static_cast<double>(res.detEgo) / res.objects;
+                        sEarly += static_cast<double>(res.detEarly) / res.objects;
+                        sLate += static_cast<double>(res.detLate) / res.objects;
+                        sIdeal += static_cast<double>(res.detIdeal) / res.objects;
+                    }
+                }
+            }
+            double d = std::max<long>(nRec, 1);
+            double earlyMbps = sBytes / std::max<long>(nAll, 1) * 8.0 * model.rateHz / 1e6;
+            std::fprintf(sw, "%.2f,%.1f,%d,%zu,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.1f\n", v, bw, runs, frames.size(),
+                         sEgo / d, sEarly / d, sLate / d, sIdeal / d, earlyMbps, usableE / std::max(sentE, 1.0),
+                         usableL / std::max(sentL, 1.0), sLat / std::max<long>(nAll, 1));
+            std::printf("%7.2f %8.1f | %6.3f %6.3f %6.3f %6.3f | %9.2f %7.0f%%\n", v, bw, sEgo / d, sEarly / d,
+                        sLate / d, sIdeal / d, earlyMbps, 100.0 * usableE / std::max(sentE, 1.0));
+        }
+    }
+    std::fclose(sw);
+    appendRunInfo(out, base);
+    FILE* info = std::fopen((out / "run_info.txt").string().c_str(), "a");
+    if (info) {
+        std::fprintf(info, "sweep_runs %d\n", runs);
+        std::fclose(info);
+    }
+    return 0;
+}
+
+static int runDemo(const Args& a) {
+    SensorModel model = makeModel(a);
+    fs::path out = a.str("out", "out");
+    const bool sweep = a.has("sweep");
+    DemoWorld world;
+    std::vector<FrameData> frames;
+    int rc = generateDemo(a, model, out, /*writePly=*/!sweep, world, frames);
+    if (rc != 0) return rc;
+    if (sweep) rc = runSweep(frames, model, a, out);
+    else rc = runV2X(frames, model, makeV2X(a), out, true);
+    if (rc == 0) std::printf("\nwrote %s\n", out.string().c_str());
+    return rc;
 }
 
 static int runObj(const Args& a) {

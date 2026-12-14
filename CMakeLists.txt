@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(lidarsim VERSION 0.2.0 LANGUAGES CXX)
+project(lidarsim VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -9,7 +9,7 @@ endif()
 
 find_package(Threads REQUIRED)
 
-add_library(lidarcore STATIC src/scene.cpp src/lidar.cpp)
+add_library(lidarcore STATIC src/scene.cpp src/lidar.cpp src/v2x.cpp)
 target_include_directories(lidarcore PUBLIC src)
 target_link_libraries(lidarcore PUBLIC Threads::Threads)
 # Optimisation level is left to the build type (Release = /O2 or -O2, Debug = none),

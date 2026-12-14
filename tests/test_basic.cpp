@@ -5,6 +5,7 @@
 
 #include "../src/lidar.h"
 #include "../src/scene.h"
+#include "../src/v2x.h"
 
 using namespace lidarsim;
 
@@ -169,6 +170,107 @@ int main() {
               "OBJ: 'o' lines start new instances; faces keep their material");
         std::remove("test_scene.obj");
         std::remove("test_scene.mtl");
+    }
+    // 8. Voxel downsampling keeps one point per voxel (the first), and voxel 0 keeps everything.
+    {
+        auto mk = [](float x, float y, float z, int inst) {
+            Point p{};
+            p.world = {x, y, z};
+            p.local = p.world;
+            p.intensity = 1.0f;
+            p.range = 1.0f;
+            p.instance = inst;
+            return p;
+        };
+        std::vector<Point> pts = {mk(0.1f, 0.1f, 0.1f, 1), mk(0.2f, 0.2f, 0.2f, 2), mk(0.3f, 0.3f, 0.3f, 3),
+                                  mk(2.0f, 2.0f, 2.0f, 4)};
+        auto d = voxelDownsample(pts, 0.5f);
+        CHECK(d.size() == 2 && d[0].instance == 1 && d[1].instance == 4, "voxelDownsample keeps the first point per voxel");
+        CHECK(voxelDownsample(pts, 0.0f).size() == 4, "voxelDownsample with voxel 0 keeps every point");
+    }
+    // 9. Link model: latency = fixed + bytes / bandwidth; loss 1 never delivers; deadline decides usability.
+    {
+        LinkModel link;
+        link.bandwidthMbps = 10.0f; link.latencyMs = 10.0f; link.jitterMs = 0.0f; link.lossPerPacket = 0.0f;
+        link.mtuBytes = 1400; link.deadlineMs = 200.0f;
+        Rng rng(1);
+        Transmission t = simulateTransmission(125000, link, rng);  // 1 Mbit at 10 Mbit/s = 100 ms
+        CHECK(t.packets == 90 && std::fabs(t.latencyMs - 110.0f) < 0.01f && t.delivered && t.usable(),
+              "link: 125 kB at 10 Mbps takes 100 ms + 10 ms, 90 packets");
+        link.deadlineMs = 100.0f;
+        Transmission late = simulateTransmission(125000, link, rng);
+        CHECK(late.delivered && !late.onTime && !late.usable(), "link: arriving after the deadline is not usable");
+        link.deadlineMs = 200.0f; link.lossPerPacket = 1.0f;
+        Transmission lost = simulateTransmission(125000, link, rng);
+        CHECK(!lost.delivered, "link: loss probability 1 never delivers");
+    }
+    // 10. Fusion: an object the ego cannot see (3 points) but a sender sees well (50 points).
+    {
+        auto mk = [](float x, float y, float z, int inst) {
+            Point p{};
+            p.world = {x, y, z};
+            p.local = p.world;
+            p.intensity = 1.0f;
+            p.range = 1.0f;
+            p.instance = inst;
+            return p;
+        };
+        std::vector<Point> ego, sender;
+        for (int i = 0; i < 3; ++i) ego.push_back(mk(30.0f + i, 0, 0, 5));
+        for (int i = 0; i < 50; ++i) sender.push_back(mk(30.0f + 0.1f * i, 1.0f, 0, 5));
+        FrameInput in;
+        in.egoPos = {0, 0, 0};
+        in.ego = &ego;
+        in.senders.push_back(&sender);
+        in.objects.push_back({5, "target", "car", {30, 0, 0}});
+        V2XConfig cfg;
+        cfg.voxel = 0.0f; cfg.roi = 100.0f; cfg.detectMin = 10; cfg.detectVoxel = 0.0f;  // plain point counts
+        cfg.link.bandwidthMbps = 1000.0f; cfg.link.latencyMs = 5.0f; cfg.link.jitterMs = 0.0f;
+        cfg.link.lossPerPacket = 0.0f; cfg.link.deadlineMs = 100.0f;
+        V2XResult good = evaluateFrame(in, cfg, true);
+        CHECK(good.objects == 1 && good.detEgo == 0 && good.detEarly == 1 && good.detLate == 1 && good.detIdeal == 1,
+              "fusion: a good link lets the ego detect what it cannot see alone");
+        CHECK(good.earlyBytes == 64 + 50 * 7 && good.fused.size() == 53, "fusion: payload size and fused cloud size");
+        cfg.link.lossPerPacket = 1.0f;
+        V2XResult bad = evaluateFrame(in, cfg, false);
+        CHECK(bad.detEarly == 0 && bad.detLate == 0 && bad.detIdeal == 1, "fusion: a dead link gives no gain");
+        cfg.link.lossPerPacket = 0.01f; cfg.link.jitterMs = 4.0f;
+        V2XResult r1 = evaluateFrame(in, cfg, false), r2 = evaluateFrame(in, cfg, false);
+        CHECK(r1.meanLatencyMs == r2.meanLatencyMs && r1.earlyUsable == r2.earlyUsable,
+              "fusion: network randomness is deterministic for a given seed");
+    }
+    // 11. Voxel evidence: repeated points in one voxel count once, overlap between sensors is not double counted.
+    {
+        auto mk = [](float x, int inst) {
+            Point p{};
+            p.world = {x, 0, 0};
+            p.local = p.world;
+            p.intensity = 1.0f;
+            p.range = 1.0f;
+            p.instance = inst;
+            return p;
+        };
+        std::vector<Point> ego, sender, dense;
+        for (int k = 0; k < 6; ++k) ego.push_back(mk(30.0f + 0.3f * k + 0.05f, 5));     // voxels 0..5
+        for (int k = 3; k < 10; ++k) sender.push_back(mk(30.0f + 0.3f * k + 0.05f, 5)); // voxels 3..9
+        for (int k = 0; k < 50; ++k) dense.push_back(mk(30.01f + 0.001f * k, 5));       // 50 points, 1 voxel
+        Evidence evDense = buildEvidence(dense, 0.3f, 0);
+        Evidence evDensePts = buildEvidence(dense, 0.0f, 0);
+        CHECK(evDense[5].size() == 1 && evDensePts[5].size() == 50,
+              "evidence: 50 points in one voxel = 1 voxel, but 50 points");
+        FrameInput in;
+        in.egoPos = {0, 0, 0};
+        in.ego = &ego;
+        in.senders.push_back(&sender);
+        in.objects.push_back({5, "target", "car", {31, 0, 0}});
+        V2XConfig cfg;
+        cfg.voxel = 0.3f; cfg.roi = 100.0f; cfg.detectMin = 10; cfg.detectVoxel = 0.3f;
+        cfg.link.bandwidthMbps = 1000.0f; cfg.link.latencyMs = 5.0f; cfg.link.jitterMs = 0.0f;
+        cfg.link.lossPerPacket = 0.0f; cfg.link.deadlineMs = 100.0f;
+        V2XResult res = evaluateFrame(in, cfg, false);
+        // ego alone: 6 voxels, sender alone: 7 voxels, union of voxels 0..9 = 10 -> only early fusion detects it
+        CHECK(res.detEgo == 0 && res.detLate == 0 && res.detEarly == 1 && res.detIdeal == 1,
+              "evidence: two partial views together reach the threshold (early fusion), late fusion cannot");
     }
     std::printf("%s\n", failures ? "SOME TESTS FAILED" : "ALL TESTS PASSED");
     return failures ? 1 : 0;

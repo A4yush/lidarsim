@@ -1,6 +1,6 @@
 # lidarsim - Code Guide
 
-How every file works, in the order that is easiest to read. Matches **version 0.2.0**. Update this file whenever the code changes (see the changelog in `DOCS.md`).
+How every file works, in the order that is easiest to read. Matches **version 0.3.0**. Update this file whenever the code changes (see the changelog in `DOCS.md`).
 
 ---
 
@@ -18,7 +18,13 @@ SensorModel (beam angles)  +  Pose (where the sensor is)
    add noise, drop some returns, compute intensity ----> Point
               |
               v
-   list of Points  ---> writePLY()  (and, for V2X, merge the lists of several sensors)
+   list of Points  ---> writePLY()
+              |
+              v   (V2X layer, v2x.h/.cpp: several sensors, one receiver)
+   downsample -> payload size -> link model -> usable at the receiver?
+              |
+              v
+   early fusion (merge clouds) / late fusion (merge detection lists) -> which objects are detected? -> recall
 ```
 
 Data flow between files:
@@ -27,10 +33,11 @@ Data flow between files:
 vec.h  <--  scene.h/.cpp  <--  lidar.h/.cpp  <--  main.cpp
                                     ^                 |
                                 io.h (PLY output) ----+
-tests/test_basic.cpp uses scene + lidar
+v2x.h/.cpp builds on lidar.h and rng.h and is used by main.cpp and the tests.
+tests/test_basic.cpp uses scene + lidar + v2x
 ```
 
-**Recommended reading order:** `vec.h` -> `scene.h` -> `scene.cpp` -> `lidar.h` -> `lidar.cpp` -> `io.h` -> `main.cpp` -> `tests/test_basic.cpp`.
+**Recommended reading order:** `vec.h` -> `scene.h` -> `scene.cpp` -> `rng.h` -> `lidar.h` -> `lidar.cpp` -> `io.h` -> `v2x.h` -> `v2x.cpp` -> `main.cpp` -> `tests/test_basic.cpp`.
 
 ---
 
@@ -111,9 +118,9 @@ Testing every ray against every triangle is far too slow for big scenes. The BVH
 - **`Point`**: `world` (true position of the hit in the world frame), `local` (the raw measurement: range times beam direction, in the sensor frame at firing time), `intensity`, noisy `range`, `time` offset within the sweep, the `sensor` id, and the ground truth `label` (class) and `instance` (object id).
 - **`ScanOptions`**: `seed`, `frame`, `threads` (0 = all cores), `ignoreObject` (the car carrying the sensor), `sensorId`, and the sensor motion during the sweep: `velocity` (world frame) and `yawRateDegPerSec`.
 
-### Random numbers (`Rng`, anonymous namespace)
+### Random numbers (`Rng`, in `rng.h`)
 
-A tiny splitmix64 generator (`next`), `uniform()` in [0,1), and `gauss()` using the Box-Muller transform. `mix(a, b)` hashes two numbers into one seed.
+A tiny splitmix64 generator (`next`), `uniform()` in [0,1), and `gauss()` using the Box-Muller transform. `mixSeed(a, b)` hashes two numbers into one seed. Since 0.3.0 both live in `rng.h` because the network model uses them too.
 
 ### `scan()` step by step
 
@@ -143,7 +150,71 @@ Not modelled yet: other objects moving during the sweep (only the sensor moves),
 
 ---
 
-## 5. `src/main.cpp` - command line and the V2X demo
+## 5. `src/rng.h`, `src/v2x.h`, `src/v2x.cpp` - the V2X layer
+
+This layer answers: *if other vehicles or roadside units share their lidar data with the ego car, over a
+realistic link, how much more does the ego car know?*
+
+### `rng.h`
+
+`Rng` (splitmix64) and `mixSeed(a, b)`. Both the lidar noise and the network randomness use them, so the same seed
+always gives the same result on any machine and any number of threads.
+
+### Types in `v2x.h`
+
+| Type | Meaning |
+|---|---|
+| `LinkModel` | bandwidth, fixed latency, jitter, per-packet loss, MTU, deadline for one sender-to-ego link |
+| `PayloadModel` | bytes per point (7), per message header (64), per detection (48) |
+| `Transmission` | result for one message: bytes, packets, latency, `delivered`, `onTime`, `usable()` |
+| `Evidence` | `map<instance id, sorted unique keys>`: what a receiver knows about each object |
+| `ObjectInfo` | an annotated object (instance id, name, class, centre) |
+| `V2XConfig` | voxel size, link, payload, detection threshold and voxel, ROI, network seed |
+| `FrameInput` | one frame: ego cloud, sender clouds, objects, ego position (+ optional precomputed data for sweeps) |
+| `V2XResult` | detections for ego / early / late / ideal, bytes, usable messages, mean latency, fused cloud |
+
+### Functions in `v2x.cpp`
+
+- **`voxelDownsample(points, voxel)`:** walks the points in order and keeps a point only if its voxel
+  (`voxelKey(world position)`) has not been seen yet, so one point (the first) survives per voxel. The result is
+  deterministic because the input order is. `voxel <= 0` returns the input unchanged.
+- **`voxelKey`:** floor(position / voxel size) on each axis, packed into 21 bits each (offset so negative
+  coordinates work) in one 64-bit number.
+- **`simulateTransmission(bytes, link, rng)`:** `packets = ceil(bytes / mtu)`;
+  `latency = fixed + |jitter x gauss| + bytes x 8 / bandwidth`; a message arrives only if all packets do, which has
+  probability `(1 - loss)^packets`, drawn with one random number instead of one per packet; `onTime` is
+  `latency <= deadline`. It always consumes the same random draws, so results do not shift when settings change.
+- **`buildEvidence(points, detectVoxel, tag)`:** for each point with an instance id, adds a key to that object's
+  list. With `detectVoxel > 0` the key is the occupied voxel, otherwise it is unique per point (`tag` is the cloud
+  number, so points of different clouds never collide). Lists are sorted and deduplicated.
+- **`unionSize(lists)` (internal):** merges sorted key lists with `std::set_union` and returns the count. This is
+  how two sensors that see the same surface are not counted twice.
+
+### `evaluateFrame` step by step
+
+1. **Objects to evaluate:** annotated objects within `roi` metres of the ego car (ego car itself excluded).
+2. **Evidence:** of the ego cloud and of each sender's full cloud (computed here, or taken from the optional
+   precomputed pointers in `FrameInput`, which the sweep uses to avoid redoing work).
+3. **`detEgo`:** an object counts if its evidence list in the ego cloud has at least `detectMin` keys.
+4. **`detIdeal`:** same, using the union of ego and all senders' full evidence. No network, no downsampling.
+5. **Early fusion:** for each sender: downsample (or take the precomputed one), `bytes = header + points x
+   bytesPerPoint`, `simulateTransmission` with its own random stream seeded from `(seed, frame, sender, 0)`. If
+   the message is usable, the sender's downsampled evidence joins the ego's (union) and, if requested, its points
+   are appended to the fused cloud. `detEarly` counts objects whose union reaches the threshold.
+6. **Late fusion:** each sender decides which annotated objects *it* detects from its own full cloud, sends the
+   list (`bytes = header + objects x bytesPerDetection`, random stream `(seed, frame, sender, 1)`). Usable lists
+   are added to the set of objects the ego car knows. `detLate` counts evaluated objects in that set.
+7. The result also reports bytes sent, how many messages were usable, and the mean early-fusion latency.
+
+**Why late fusion can be worse than early:** it combines *decisions* (each sender must reach the threshold
+alone), while early fusion combines *evidence* (partial views from several sensors can add up).
+
+**Why downsampling at the detection voxel size is free:** keeping one point per 0.3 m voxel keeps every occupied
+0.3 m voxel, so the evidence is unchanged. A coarser voxel (0.5 m or more) really loses evidence.
+
+---
+
+## 6. `src/main.cpp` - command line and the V2X demo
 
 - **`Args`**: a minimal parser. `--key v1 v2 ...` is stored as a list; `str()`, `num()`, `integer()` read values with defaults.
 - **`makeModel`**: picks the preset (`--sensor`) and applies `--range`, `--noise`, `--dropout`.
@@ -158,12 +229,21 @@ Not modelled yet: other objects moving during the sweep (only the sensor moves),
   5. Write the per-sensor and merged PLY files, `poses.csv` rows and `stats.csv` rows (points, raw bytes, Mbit/s, voxels).
   6. Print the ego-alone versus merged coverage.
 - **Ground truth outputs (0.2.0):** `Annotation` holds the 3D box and name of an object. Static ones (parked cars, truck) are created in `buildStaticDemo`, the two cars are added every frame. For each frame `runDemo` writes `gt_boxes.csv` and counts the points per `instance` for each source in `visibility.csv`. `applyNaiveWorld` implements `--distort`: it replaces each point's `world` by `startRotation * local + startPosition`, which is what a pipeline without motion compensation would do.
+- **0.3.0 structure:** the old `runDemo` was split. `generateDemo` does everything described above (scan, ground truth
+  files, PLY files) and keeps every frame's clouds and annotations in memory (`FrameData`). Then either `runV2X`
+  (one setting: calls `evaluateFrame` for each frame, writes `v2x.csv` and the fused PLY files) or `runSweep` (the grid)
+  runs on the stored frames. `makeV2X` turns the command line into a `V2XConfig`, `buildObjects` turns the
+  annotations into `ObjectInfo` (ego car excluded).
+- **`runSweep`:** precomputes the evidence of the full clouds once, then for each voxel size downsamples all sender
+  clouds and their evidence once, and for each bandwidth and each of `--runs` network seeds calls `evaluateFrame`
+  on every frame. It averages recall over frames that contain at least one object and over the runs, and writes
+  `sweep.csv`. The lidar scan is not repeated.
 - **`runObj`**: loads an OBJ, places one sensor (`--pos`, `--yaw`), writes `scan.ply`.
 - **`main`**: with no arguments, prints usage. If `--obj` is present, runs `runObj`; otherwise any other arguments run the demo.
 
 ---
 
-## 6. `tests/test_basic.cpp`
+## 7. `tests/test_basic.cpp`
 
 A tiny `CHECK` macro (no framework). It tests:
 
@@ -175,19 +255,23 @@ A tiny `CHECK` macro (no framework). It tests:
 6. Ground truth: a trace and a scan report the right instance and class.
 7. Sensor motion: a 10 m/s sensor sees a wall 30 m away about 1 m closer at the end of a sweep.
 8. OBJ loading: materials from `usemtl`/`mtllib`, new instances from `o`.
+9. `voxelDownsample`: first point per voxel is kept; voxel 0 keeps everything.
+10. Link model: exact latency and packet count for a known message, loss 1 never delivers, deadline decides usability.
+11. Fusion: an object seen by a sender but barely by the ego car is detected with a good link, not with a dead one; payload and fused-cloud sizes; same seed gives the same network outcome.
+12. Evidence: 50 points in one voxel count once; two partial views reach the threshold together (early fusion) but not separately (late fusion).
 
 ---
 
-## 7. `CMakeLists.txt`
+## 8. `CMakeLists.txt`
 
-- `lidarcore`: static library from `scene.cpp` and `lidar.cpp`.
+- `lidarcore`: static library from `scene.cpp`, `lidar.cpp` and `v2x.cpp`.
 - `lidarsim`: the executable (`main.cpp`) linked to `lidarcore`.
 - `test_basic`: the tests, also linked to `lidarcore`.
 - No optimisation flag is forced; the build type decides (use Release for experiments).
 
 ---
 
-## 8. How to extend it
+## 9. How to extend it
 
 **Add a sensor preset:** in `lidar.cpp` add a function like `hdl64e()` with your elevations, steps, range and noise; add its name to `byName()`; add the declaration in `lidar.h`; list it in the `--sensor` help text.
 
@@ -197,4 +281,8 @@ A tiny `CHECK` macro (no framework). It tests:
 
 **Add a new sensor to the demo:** add another `Pose`, another entry in the `ignore[]` and `cloud[]` arrays, and extend the merge and the CSV rows.
 
-**Typical next changes (see the roadmap in `DOCS.md`):** moving targets during a sweep (give dynamic objects a velocity and move them per azimuth step), a two-level BVH for large moving meshes, a V2X layer (compression, latency, loss, fusion).
+**Typical next changes (see the roadmap in `DOCS.md`):** a more realistic detector instead of the evidence proxy (replace the `unionSize(...) >= need` checks in `evaluateFrame`), intermediate (feature) fusion, retransmission or a channel-sharing model in `simulateTransmission`, localisation and clock errors, moving targets during a sweep, a two-level BVH for large moving meshes.
+
+**Add a new fusion method:** write another block in `evaluateFrame` next to the early and late ones, add its detection count to `V2XResult`, then add the column to `v2x.csv` and `sweep.csv` in `main.cpp`.
+
+**Add another sender:** add its pose and scan in `generateDemo`, store its cloud in `FrameData`, and push it into `FrameInput::senders` in `runV2X` and `runSweep` (and into the precomputed arrays there).

@@ -11,6 +11,7 @@ an oncoming car and a roadside unit around a stopped truck and measures what coo
 - Multithreaded; output is bit-identical for any thread count
 - Ground truth: per-point class and object id, 3D boxes, and per-object visibility counts
 - Sensor motion during the sweep (motion distortion)
+- V2X layer: downsampling, link model (bandwidth, latency, loss), early and late fusion, detection recall, bandwidth sweep
 - Tests: analytic ground range, BVH vs brute force, determinism
 
 ```
@@ -22,5 +23,5 @@ cmake --build build -j
 
 Full documentation, sensor parameters, limitations and roadmap: [DOCS.md](DOCS.md).
 
-Status: v0.2.0, early research code. Sensor tables for the HDL models are approximate and the simulator is not yet
+Status: v0.3.0, early research code. Sensor tables for the HDL models are approximate and the simulator is not yet
 validated against real lidar data.

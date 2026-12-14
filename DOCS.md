@@ -1,6 +1,6 @@
 # lidarsim - Documentation
 
-**Version 0.2.0** | C++17 | no external dependencies | Windows (VS 2022), Linux, macOS
+**Version 0.3.0** | C++17 | no external dependencies | Windows (VS 2022), Linux, macOS
 
 A small, deterministic lidar simulator for V2X (cooperative perception) research. It ray-casts a triangle
 scene with a BVH, models a spinning multi-beam sensor (VLP-16 / HDL-32E / HDL-64E style), adds range noise
@@ -65,6 +65,19 @@ lidarsim --obj scene.obj [options]       one scan of an OBJ scene
 | `--out dir` | `out` | output folder |
 | `--local` | off | write per-sensor PLY files in the sensor frame (raw measurement) instead of the world frame |
 | `--distort` | off | the sensors move during the sweep and the files contain the uncorrected ("naive") cloud, see section 5 |
+| `--voxel` | 0.3 | V2X: voxel size (m) used to downsample the clouds before sending; 0 = send every point |
+| `--bandwidth` | 20 | V2X: link rate in Mbit/s, per sender-to-ego link |
+| `--latency` | 10 | V2X: fixed delay in ms |
+| `--jitter` | 3 | V2X: random extra delay in ms (half-normal, this sigma) |
+| `--loss` | 0.001 | V2X: probability that one packet is lost |
+| `--deadline` | 100 | V2X: data arriving later than this (ms) is useless |
+| `--bytes-per-point` | 7 | V2X: bytes per transmitted point (7 = 3 x 16-bit position + 8-bit intensity) |
+| `--detect-min` | 10 | V2X: an object counts as detected with at least this many evidence units |
+| `--detect-voxel` | 0.3 | V2X: evidence unit = occupied voxel of this size (m); 0 = count raw points |
+| `--net-seed` | 1 | V2X: seed of the network randomness |
+| `--sweep` | off | V2X: run a grid over voxel size and bandwidth instead of a single setting |
+| `--bw`, `--voxels` | 2 5 10 20 50 100 / 0 0.2 0.5 1 | sweep grids (lists) |
+| `--runs` | 10 | sweep: repetitions with different network seeds |
 | `--pos x y z` | 0 0 0 | (`--obj` mode) sensor position |
 | `--yaw deg` | 0 | (`--obj` mode) sensor heading |
 
@@ -97,6 +110,9 @@ For each demo frame `NNNN` in the output folder:
 | `visibility.csv` | points per annotated object and source per frame (see below) |
 | `classes.csv` | label index -> class name and reflectivity |
 | `run_info.txt` | version and parameters of the run, for reproducibility |
+| `v2x.csv` | per frame: objects, detections (ego / early / late / ideal), recall, bytes, usable messages, latency (see V2X layer) |
+| `frame_NNNN_fused.ply` | what the ego car really holds after early fusion: its own cloud + the sender clouds that arrived in time |
+| `sweep.csv` | (`--sweep` only) one row per voxel size and bandwidth: mean recall, bandwidth, on-time ratio |
 
 PLY layout: binary little-endian, properties `x y z intensity` (float32), `sensor` (uint8), `label` (uint8, class) and `instance` (int32, object id, -1 = none).
 Open in CloudCompare, MeshLab, or Open3D. In CloudCompare, colour by the `sensor` scalar field.
@@ -142,6 +158,8 @@ src/vec.h       Vec3, Mat3, Ray, AABB (header only)
 src/scene.h/.cpp  Triangle, BVH, Scene (static geometry + per-frame dynamic objects), OBJ loader
 src/lidar.h/.cpp  SensorModel presets, Pose, Point, scan()
 src/io.h        PLY writer
+src/rng.h       random number generator shared by sensor noise and network model
+src/v2x.h/.cpp  V2X layer: downsampling, link model, early/late fusion, detection proxy, recall
 src/main.cpp    CLI, V2X demo scenario, metrics
 tests/test_basic.cpp  correctness tests
 ```
@@ -210,6 +228,67 @@ The two cars are also solid objects, so they occlude each other's and the RSU's 
 The console output per frame shows points per sensor and how many more ROI voxels the merged cloud covers
 than the ego car alone. Cars use 4.5 x 1.8 x 1.2 m bodies with a 2.4 x 1.7 x 0.5 m cabin.
 
+### The V2X layer (0.3.0)
+
+After the lidars have scanned a frame, the ego car (receiver) gets help from two senders: the oncoming car and
+the roadside unit (RSU). Two strategies are evaluated side by side:
+
+- **Early fusion:** each sender downsamples its cloud (`--voxel`), sends it, and the ego car merges what arrives.
+  Message size = 64 bytes header + points x `--bytes-per-point` (default 7 = quantised x, y, z as 16 bit and
+  intensity as 8 bit, no entropy coding, so real codecs would be smaller).
+- **Late fusion:** each sender detects objects itself and sends only the list: 64 bytes + 48 bytes per object.
+
+**Link model** (one independent link per sender, no contention between links):
+
+- packets = ceil(bytes / 1400)
+- latency = fixed latency + |jitter| + bytes x 8 / bandwidth
+- a message is delivered only if **all** its packets survive, i.e. with probability (1 - loss)^packets. There is no
+  retransmission (UDP-like). Big raw clouds therefore lose far more messages than small ones.
+- a delivered message is useful only if latency <= deadline (default 100 ms, one frame period). Late data is discarded.
+
+**Detection proxy (not a real detector).** Using the ground truth object ids, an object counts as *detected* if the
+receiver holds at least `--detect-min` (10) units of evidence on it. By default the unit is an occupied voxel of
+`--detect-voxel` (0.3 m), so two sensors seeing the same surface are not double counted, and downsampling at the same
+voxel size loses nothing. With `--detect-voxel 0` the unit is a raw lidar point.
+
+**Metric.** For the annotated objects within `--roi` (60 m) of the ego car, ego car excluded, the fraction detected:
+
+| Column | Meaning |
+|---|---|
+| `recall_ego` | the ego car alone |
+| `recall_early` | ego + senders' downsampled clouds that arrived in time |
+| `recall_late` | ego detections + senders' detection lists that arrived in time |
+| `recall_ideal` | ego + all full clouds, no network (upper bound) |
+
+**Running it:**
+
+```
+lidarsim --demo v2x --out out_v2x                              (one setting, v2x.csv + fused clouds)
+lidarsim --demo v2x --bandwidth 10 --voxel 0.5 --loss 0.01     (another link)
+lidarsim --demo v2x --sweep --out out_sweep                    (grid, sweep.csv, takes ~10 s)
+lidarsim --demo v2x --sweep --detect-min 30 --runs 20          (harder detection threshold)
+```
+
+The lidar frames are scanned once and kept in memory, then every network setting is evaluated on them, so a sweep
+costs little more than one run. Memory grows with the number of frames (about 4 MB per frame with a VLP-16 and
+three sensors).
+
+**Example results** (default scenario, VLP-16, 20 frames, 10 network seeds, `--detect-min 10`):
+
+| Setting | Recall | Data to the ego car |
+|---|---|---|
+| ego alone | 0.850 | none |
+| early fusion, raw cloud, 20 Mbps link | 0.981 | 27.9 Mbps offered, only 90% of messages on time |
+| early fusion, 0.3 m voxels, 10 Mbps link | 0.982 | 10 Mbps, 98% on time |
+| early fusion, 1.0 m voxels | 0.971 | 4.6 Mbps |
+| late fusion | 0.961 | well below 0.1 Mbps |
+| ideal (no network) | 0.983 | upper bound |
+
+With `--detect-min 30` (a stricter detector) the numbers become: ego 0.467, early 0.601, late 0.478, ideal 0.606. Late
+fusion helps less there because no single sender has enough evidence alone, while early fusion combines partial
+views. These are results of one small synthetic scenario and a proxy detector, so use them to see the mechanics,
+not as general conclusions.
+
 ---
 
 ## 7. Tests
@@ -224,6 +303,10 @@ than the ego car alone. Cars use 4.5 x 1.8 x 1.2 m bodies with a 2.4 x 1.7 x 0.5
 6. Ground truth: a hit reports the right instance, class and distance; scan points carry them.
 7. Sensor motion: a 10 m/s sensor facing a wall 30 m away sees it about 1 m closer at the end of the sweep.
 8. OBJ loader: `usemtl`/`mtllib` create materials with reflectivity from `Kd`; `o` lines start new instances.
+9. Voxel downsampling keeps the first point per voxel; voxel 0 keeps everything.
+10. Link model: 125 kB at 10 Mbps takes 110 ms with 10 ms fixed delay and 90 packets; loss 1 never delivers; late data is not usable.
+11. Fusion: an object the ego car barely sees but a sender sees well is detected after fusion with a good link and not with a dead link; payload and fused-cloud sizes; network randomness is deterministic.
+12. Evidence: 50 points in one voxel count as 1 voxel; two partial views combine to reach the threshold only with early fusion.
 
 Measured on a 2-core cloud container: about 4 M rays/s for the demo (about 28.8k rays per VLP-16 frame, so
 roughly 0.007 s per frame per sensor). A laptop with more cores will be faster.
@@ -238,8 +321,11 @@ roughly 0.007 s per frame per sensor). A laptop with more cores will be faster.
 - **Dynamic objects** are tested by brute force inside their bounding box. Large dynamic meshes would need
   a two-level BVH.
 - **Sensor tables** for HDL-32E and HDL-64E are approximate.
-- **No time synchronisation or communication model:** only the raw data size is reported. Latency, loss and
-  fusion algorithms are meant to be added on top (ns-3 or a fusion module).
+- **V2X detection is a proxy:** it uses the ground truth object ids and a threshold on evidence (occupied voxels or points). There are no false positives, no classification, no box accuracy. A real detector (for example PointPillars) would behave differently.
+- **Network model is simple:** independent links, no channel contention, no retransmission, no handover, no mobility-dependent rate. Use ns-3 for a detailed network and feed it the traces (sizes and times) from `v2x.csv`.
+- **No localisation or clock errors:** poses are exact and clocks are perfect. Late data is discarded, not extrapolated.
+- **Payload model:** 7 bytes per point is simple quantisation. Real point cloud codecs (octree, Draco, learned) reach less.
+- **Small experiment:** one scenario, two senders, one receiver. The sweep repeats only the network randomness; the lidar noise is fixed by `--seed`, so spread between runs underestimates the true variability.
 - **Ground truth boxes** are exported only for the annotated vehicles in the demo scenario. OBJ scenes get per-point class and instance ids but no boxes.
 
 ---
@@ -249,7 +335,7 @@ roughly 0.007 s per frame per sensor). A laptop with more cores will be faster.
 Planned in this order; each step will bump the version and update this file.
 
 1. ~~**v0.2**~~ done in 0.2.0: ground truth labels and boxes, visibility counts, sensor motion distortion, OBJ materials.
-2. **v0.3** V2X layer: point cloud compression sizes, transmission latency/loss models, early / late / intermediate fusion.
+2. ~~**v0.3**~~ done in 0.3.0: downsampling and payload sizes, link model, early and late fusion, evidence-based detection proxy, recall, bandwidth sweep. Still open: intermediate (feature) fusion and a real detector.
 3. **v0.4** weather noise model; calibration against real lidar data.
 4. **Experiments and writing** for the thesis / paper (coverage gain vs. bandwidth, occlusion handling, sensor placement for RSUs).
 5. **Unreal Engine 5 port:** same sensor model as a C++ actor using parallel line traces against complex collision, for photo-realistic
@@ -301,6 +387,15 @@ and the documentation never disagree.
 ---
 
 ## Changelog
+
+### 0.3.0 - 2026-12-13
+- New V2X layer (`src/v2x.h/.cpp`): voxel downsampling, payload size model, link model (bandwidth, latency, jitter, per-packet loss, deadline), early fusion (point clouds) and late fusion (detection lists).
+- Detection proxy from ground truth: an object is detected with enough evidence (occupied voxels of `--detect-voxel`, or raw points with `--detect-voxel 0`); recall for ego alone, early, late and ideal.
+- New outputs: `v2x.csv` (per frame), `frame_NNNN_fused.ply` (what the ego car really holds), `sweep.csv` (grid over voxel size and bandwidth with `--sweep`, `--bw`, `--voxels`, `--runs`).
+- New options: `--voxel --bandwidth --latency --jitter --loss --deadline --bytes-per-point --detect-min --detect-voxel --net-seed`.
+- The RNG moved to `src/rng.h` (shared by sensor and network). Lidar output is bit-identical to 0.2.0 for the same arguments.
+- The demo now scans once and keeps the frames in memory, so many network settings can be evaluated on the same data.
+- Tests: 23 checks (11 new).
 
 ### 0.2.0 - 2026-12-12
 - Ground truth: every point carries `label` (class) and `instance` (object id); PLY files have the two new properties.
