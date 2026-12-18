@@ -1,6 +1,6 @@
 # lidarsim - Documentation
 
-**Version 0.3.0** | C++17 | no external dependencies | Windows (VS 2022), Linux, macOS
+**Version 0.4.0** | C++17 | no external dependencies | Windows (VS 2022), Linux, macOS
 
 A small, deterministic lidar simulator for V2X (cooperative perception) research. It ray-casts a triangle
 scene with a BVH, models a spinning multi-beam sensor (VLP-16 / HDL-32E / HDL-64E style), adds range noise
@@ -48,6 +48,7 @@ cmake --build build -j
 
 ```
 lidarsim --demo v2x [options]            built-in cooperative-perception scenario
+lidarsim --input <folder> [options]      evaluate a recorded dataset (demo output, Unreal Engine plugin, ...)
 lidarsim --obj scene.obj [options]       one scan of an OBJ scene
 ```
 
@@ -78,6 +79,9 @@ lidarsim --obj scene.obj [options]       one scan of an OBJ scene
 | `--sweep` | off | V2X: run a grid over voxel size and bandwidth instead of a single setting |
 | `--bw`, `--voxels` | 2 5 10 20 50 100 / 0 0.2 0.5 1 | sweep grids (lists) |
 | `--runs` | 10 | sweep: repetitions with different network seeds |
+| `--input dir` | - | evaluate the dataset folder `dir` instead of running the demo (see "Dataset format") |
+| `--max-frames N` | all | (`--input` mode) use only the first N frames |
+| `--no-ply` | off | (`--input` mode) do not write the fused PLY files |
 | `--pos x y z` | 0 0 0 | (`--obj` mode) sensor position |
 | `--yaw deg` | 0 | (`--obj` mode) sensor heading |
 
@@ -87,7 +91,13 @@ Examples:
 lidarsim --demo v2x --sensor hdl64e --frames 50 --out run_hdl64
 lidarsim --demo v2x --range 150 --noise 0.05 --dropout 0.05
 lidarsim --obj city.obj --pos 0 0 1.8 --sensor hdl32e
+lidarsim --input out_demo --bandwidth 5 --out eval_5mbps        (re-evaluate a recorded run with another link)
+lidarsim --input D:\MyProject\Saved\LidarSim\20261214_180000 --sweep --out ue_sweep
+python tools/plot_results.py ue_sweep                            (figures into ue_sweep/plots)
 ```
+
+With `--input`, the sensor options (`--sensor`, `--noise`, ...) have no effect: the points are already recorded.
+All V2X options (`--voxel`, `--bandwidth`, `--detect-min`, `--sweep`, ...) work as usual.
 
 OBJ files: `v`, `f`, `o`/`g`, `usemtl` and `mtllib` lines are read (faces are fan-triangulated). Units are metres,
 z is up. Each `o` or `g` line starts a new object (instance id). `usemtl name` selects a material by name; its
@@ -110,6 +120,7 @@ For each demo frame `NNNN` in the output folder:
 | `visibility.csv` | points per annotated object and source per frame (see below) |
 | `classes.csv` | label index -> class name and reflectivity |
 | `run_info.txt` | version and parameters of the run, for reproducibility |
+| `dataset.txt` | describes the folder (frame rate, coordinate frame, ego vehicle id) so `--input` can read it again |
 | `v2x.csv` | per frame: objects, detections (ego / early / late / ideal), recall, bytes, usable messages, latency (see V2X layer) |
 | `frame_NNNN_fused.ply` | what the ego car really holds after early fusion: its own cloud + the sender clouds that arrived in time |
 | `sweep.csv` | (`--sweep` only) one row per voxel size and bandwidth: mean recall, bandwidth, on-time ratio |
@@ -138,6 +149,30 @@ Open in CloudCompare, MeshLab, or Open3D. In CloudCompare, colour by the `sensor
   on the stopped truck, while the merged cloud has about 790.
 - **`instance` ids** are the same in `gt_boxes.csv`, `visibility.csv` and the PLY files, and stay the same across frames.
 
+### Dataset format (0.4.0)
+
+A **dataset folder** holds recorded frames from any source. lidarsim's demo writes one; the Unreal Engine plugin
+(`docs/UE5_PLUGIN.md`) writes one; you can convert other data (CARLA, real recordings) into it.
+`lidarsim --input <folder>` evaluates it.
+
+| File | Required | Content |
+|---|---|---|
+| `poses.csv` | yes | `frame,sensor_id,name,x,y,z,yaw_deg,pitch_deg,roll_deg`. One row per frame and sensor. **Sensor 0 is the receiver (ego car)**, others are senders. Ids must be 0, 1, 2, ... without gaps. |
+| `frame_NNNN_<name>.ply` | yes | one cloud per frame and sensor (`<name>` from `poses.csv`), **world frame**, metres, x forward, y left, z up. Properties `x y z` are required; `intensity`, `sensor`, `label`, `instance` are used when present (any numeric type, binary little-endian or ASCII). |
+| `gt_boxes.csv` | yes | `frame,instance,name,class,cx,cy,cz,...` (extra columns allowed). Objects whose `instance` matches the points' `instance` field are evaluated. |
+| `dataset.txt` | no | `key value` lines: `rate_hz` (default 10), `coordinates` (`world`; `local` is refused), `ego_instance` (the receiver's own object id, excluded from the objects), `source` (free text). |
+
+Without `dataset.txt` (folders made by lidarsim 0.3 and older) the frame rate is 10 Hz and an object named
+`ego_car` is excluded. Re-evaluating the demo's own output folder with `--input` gives exactly the same `v2x.csv`
+and `sweep.csv` as the original run (checked in development).
+
+### Figures (`tools/plot_results.py`)
+
+`python tools/plot_results.py <folder>` (needs `pip install matplotlib`) reads `sweep.csv` and/or `v2x.csv` and writes
+PNG and PDF figures to `<folder>/plots/`: recall vs bandwidth (with ego / late / ideal reference lines), on-time
+messages vs bandwidth, recall vs data rate per voxel size, and recall per frame. `--dark` gives a dark background for
+slides. Fonts are Times-like serif to match a paper.
+
 ---
 
 ## 4. Coordinate conventions
@@ -160,6 +195,9 @@ src/lidar.h/.cpp  SensorModel presets, Pose, Point, scan()
 src/io.h        PLY writer
 src/rng.h       random number generator shared by sensor noise and network model
 src/v2x.h/.cpp  V2X layer: downsampling, link model, early/late fusion, detection proxy, recall
+src/dataset.h/.cpp  dataset folders: PLY reader (binary/ASCII), poses/boxes loader for --input
+tools/plot_results.py  figures from sweep.csv / v2x.csv
+ue5/LidarSim/   Unreal Engine 5 plugin (docs/UE5_PLUGIN.md)
 src/main.cpp    CLI, V2X demo scenario, metrics
 tests/test_basic.cpp  correctness tests
 ```
@@ -307,13 +345,15 @@ not as general conclusions.
 10. Link model: 125 kB at 10 Mbps takes 110 ms with 10 ms fixed delay and 90 packets; loss 1 never delivers; late data is not usable.
 11. Fusion: an object the ego car barely sees but a sender sees well is detected after fusion with a good link and not with a dead link; payload and fused-cloud sizes; network randomness is deterministic.
 12. Evidence: 50 points in one voxel count as 1 voxel; two partial views combine to reach the threshold only with early fusion.
+13. PLY reader: binary round trip with `writePLY` is exact; an ASCII file with extra and missing properties is read with defaults.
+14. Dataset folder: frames, sensors and objects load, the ego vehicle is excluded, the sensor-frame position and range are recovered from the pose, and `coordinates local` is refused.
 
 Measured on a 2-core cloud container: about 4 M rays/s for the demo (about 28.8k rays per VLP-16 frame, so
 roughly 0.007 s per frame per sensor). A laptop with more cores will be faster.
 
 ---
 
-## 8. Known limitations (v0.2)
+## 8. Known limitations (v0.4)
 
 - **Motion distortion** covers only the sensor's own motion (constant velocity and yaw rate over one sweep). Other vehicles and objects are frozen during a sweep.
 - **No beam divergence, multi-return, or weather** (rain, fog, dust) effects. No retro-reflector saturation.
@@ -326,6 +366,8 @@ roughly 0.007 s per frame per sensor). A laptop with more cores will be faster.
 - **No localisation or clock errors:** poses are exact and clocks are perfect. Late data is discarded, not extrapolated.
 - **Payload model:** 7 bytes per point is simple quantisation. Real point cloud codecs (octree, Draco, learned) reach less.
 - **Small experiment:** one scenario, two senders, one receiver. The sweep repeats only the network randomness; the lidar noise is fixed by `--seed`, so spread between runs underestimates the true variability.
+- **Unreal Engine plugin:** written but not yet compiled by the author; all beams of a scan fire at one instant (no motion distortion); reflectivity from tags only. See `docs/UE5_PLUGIN.md`.
+- **`--input` evaluation** uses only positions, object ids and poses: the detection proxy is the same oracle as for the demo.
 - **Ground truth boxes** are exported only for the annotated vehicles in the demo scenario. OBJ scenes get per-point class and instance ids but no boxes.
 
 ---
@@ -336,10 +378,11 @@ Planned in this order; each step will bump the version and update this file.
 
 1. ~~**v0.2**~~ done in 0.2.0: ground truth labels and boxes, visibility counts, sensor motion distortion, OBJ materials.
 2. ~~**v0.3**~~ done in 0.3.0: downsampling and payload sizes, link model, early and late fusion, evidence-based detection proxy, recall, bandwidth sweep. Still open: intermediate (feature) fusion and a real detector.
-3. **v0.4** weather noise model; calibration against real lidar data.
-4. **Experiments and writing** for the thesis / paper (coverage gain vs. bandwidth, occlusion handling, sensor placement for RSUs).
-5. **Unreal Engine 5 port:** same sensor model as a C++ actor using parallel line traces against complex collision, for photo-realistic
-   city scenes. The `SensorModel`, noise and output format will be reused so results stay comparable.
+3. ~~**v0.4**~~ done in 0.4.0: dataset format and `--input` evaluation, Unreal Engine 5 plugin (sensor, recorder, mover), figure script.
+4. **v0.5** first Unreal scenarios (blind junction, truck occlusion, pedestrian) and their results; a CARLA converter into the dataset format.
+5. **v0.6** a non-oracle detector (ground removal, clustering, box fitting, IoU matching against `gt_boxes.csv`).
+6. **v0.7** network traces from ns-3 (your 5G / SDN vehicular setup) instead of the simple link model.
+7. **Experiments and writing** for the thesis / paper. Weather noise and calibration against real lidar data later.
 
 ---
 
@@ -387,6 +430,15 @@ and the documentation never disagree.
 ---
 
 ## Changelog
+
+### 0.4.0 - 2026-12-14
+- **Dataset format and `--input`:** recorded frames from any source (lidarsim demo, Unreal Engine plugin, converted data) can be evaluated with the V2X layer, as a single run or a sweep. New `src/dataset.h/.cpp` (PLY reader for binary and ASCII files, folder loader). New options `--input`, `--max-frames`, `--no-ply`.
+- The demo writes `dataset.txt`, so its output folder is a dataset. Re-evaluating it with `--input` reproduces `v2x.csv` and `sweep.csv` exactly.
+- The V2X runners work with any number of senders (sensor 0 = receiver, 1..N = senders) instead of exactly two.
+- **Unreal Engine 5 plugin** (`ue5/LidarSim`, guide in `docs/UE5_PLUGIN.md`): LidarSim Sensor component (same sensor model and presets), LidarSim Recorder (writes the dataset format with ground-truth boxes, fixed time step), LidarSim Mover (constant-speed test traffic). Not yet compiled by the author.
+- **Figures:** `tools/plot_results.py` turns `sweep.csv` / `v2x.csv` into PNG and PDF plots.
+- `.gitignore` also ignores Unreal build folders, Python caches and generated plots.
+- Demo output is bit-identical to 0.3.0. Tests: 28 checks (5 new).
 
 ### 0.3.0 - 2026-12-13
 - New V2X layer (`src/v2x.h/.cpp`): voxel downsampling, payload size model, link model (bandwidth, latency, jitter, per-packet loss, deadline), early fusion (point clouds) and late fusion (detection lists).

@@ -1,6 +1,6 @@
 # lidarsim - Code Guide
 
-How every file works, in the order that is easiest to read. Matches **version 0.3.0**. Update this file whenever the code changes (see the changelog in `DOCS.md`).
+How every file works, in the order that is easiest to read. Matches **version 0.4.0**. The Unreal Engine plugin has its own guide: `docs/UE5_PLUGIN.md` (section 6). Update this file whenever the code changes (see the changelog in `DOCS.md`).
 
 ---
 
@@ -34,10 +34,11 @@ vec.h  <--  scene.h/.cpp  <--  lidar.h/.cpp  <--  main.cpp
                                     ^                 |
                                 io.h (PLY output) ----+
 v2x.h/.cpp builds on lidar.h and rng.h and is used by main.cpp and the tests.
-tests/test_basic.cpp uses scene + lidar + v2x
+dataset.h/.cpp reads recorded folders (PLY + CSV) into the same structures; main.cpp uses it for --input.
+tests/test_basic.cpp uses scene + lidar + v2x + dataset
 ```
 
-**Recommended reading order:** `vec.h` -> `scene.h` -> `scene.cpp` -> `rng.h` -> `lidar.h` -> `lidar.cpp` -> `io.h` -> `v2x.h` -> `v2x.cpp` -> `main.cpp` -> `tests/test_basic.cpp`.
+**Recommended reading order:** `vec.h` -> `scene.h` -> `scene.cpp` -> `rng.h` -> `lidar.h` -> `lidar.cpp` -> `io.h` -> `v2x.h` -> `v2x.cpp` -> `dataset.h` -> `dataset.cpp` -> `main.cpp` -> `tests/test_basic.cpp`.
 
 ---
 
@@ -214,7 +215,47 @@ alone), while early fusion combines *evidence* (partial views from several senso
 
 ---
 
-## 6. `src/main.cpp` - command line and the V2X demo
+## 6. `src/dataset.h` and `src/dataset.cpp` - reading recorded frames
+
+This module is what lets data from other tools (the Unreal plugin, later CARLA) go through the same V2X analysis.
+
+### Types
+
+| Type | Meaning |
+|---|---|
+| `FrameData` | one frame: `names`, `poses` and `clouds`, one entry per sensor (index 0 = ego/receiver), plus `objects` (the ground truth objects that can be detected, ego vehicle excluded) |
+| `Dataset` | `rateHz`, `egoInstance`, `source` and the list of `FrameData` |
+
+`FrameData` used to live in `main.cpp` with exactly three sensors; since 0.4.0 it is shared and has any number.
+
+### `readPLY(path, defaultSensor)`
+
+1. Reads the header line by line: `format` (binary little-endian or ASCII), `element vertex N`, and every
+   `property <type> <name>`. For each property it stores its type, its size in bytes and its offset inside a binary
+   record (so the record size is the sum of the sizes).
+2. Finds which property is `x`, `y`, `z`, `intensity`, `sensor`, `label`, `instance` (anything else, like `red`, is
+   skipped; CloudCompare's `scalar_` names are accepted too).
+3. Binary: reads all `N x record size` bytes in one go, then decodes each wanted property with `memcpy` (safe for
+   any alignment) and converts it to a number. ASCII: reads the numbers with `>>`.
+4. Fills `Point::world`, intensity, sensor, label, instance; missing ones get defaults (instance -1).
+
+### `loadDataset(dir, maxFrames)`
+
+1. `dataset.txt` (optional): `rate_hz`, `ego_instance`, `coordinates`, `source`. Refuses `coordinates local`, because
+   clouds in each sensor's own frame cannot be merged.
+2. `poses.csv`: columns are found **by name** (`CsvHeader`), so extra or reordered columns are fine. Builds a
+   `std::map` frame -> `FrameData` (sorted by frame number) and stores each sensor's name and pose at its id.
+3. `gt_boxes.csv`: each row becomes an `ObjectInfo` of its frame, unless it is the ego vehicle (`ego_instance`, or the
+   name `ego_car` for old folders).
+4. For each frame (up to `maxFrames`): checks sensor 0 exists and ids have no gaps, reads
+   `frame_NNNN_<name>.ply` for every sensor, and recomputes each point's sensor-frame position
+   `local = R^T (world - position)` and its range from the pose (`Mat3::transposed()` was added to `vec.h` for this).
+
+Errors throw `std::runtime_error` with the file name and the problem, which `main` prints.
+
+---
+
+## 7. `src/main.cpp` - command line and the V2X demo
 
 - **`Args`**: a minimal parser. `--key v1 v2 ...` is stored as a list; `str()`, `num()`, `integer()` read values with defaults.
 - **`makeModel`**: picks the preset (`--sensor`) and applies `--range`, `--noise`, `--dropout`.
@@ -234,16 +275,21 @@ alone), while early fusion combines *evidence* (partial views from several senso
   (one setting: calls `evaluateFrame` for each frame, writes `v2x.csv` and the fused PLY files) or `runSweep` (the grid)
   runs on the stored frames. `makeV2X` turns the command line into a `V2XConfig`, `buildObjects` turns the
   annotations into `ObjectInfo` (ego car excluded).
+- **0.4.0 structure:** `generateDemo` fills a `Dataset` (see section 6) instead of a private array, and also writes
+  `dataset.txt`. `frameInput(fd)` turns a `FrameData` into the `FrameInput` of the V2X layer: sensor 0 is the ego,
+  every other sensor becomes a sender, so `runV2X` and `runSweep` work for any number of senders. `runInput`
+  (`--input`) calls `loadDataset`, prints a summary, writes `run_info.txt` and then runs `runV2X` or `runSweep`
+  exactly as the demo does. Frames per second come from the dataset (`ds.rateHz`) for the Mbit/s figures.
 - **`runSweep`:** precomputes the evidence of the full clouds once, then for each voxel size downsamples all sender
   clouds and their evidence once, and for each bandwidth and each of `--runs` network seeds calls `evaluateFrame`
   on every frame. It averages recall over frames that contain at least one object and over the runs, and writes
   `sweep.csv`. The lidar scan is not repeated.
 - **`runObj`**: loads an OBJ, places one sensor (`--pos`, `--yaw`), writes `scan.ply`.
-- **`main`**: with no arguments, prints usage. If `--obj` is present, runs `runObj`; otherwise any other arguments run the demo.
+- **`main`**: with no arguments, prints usage. `--obj` runs `runObj`, `--input` runs `runInput`, anything else runs the demo.
 
 ---
 
-## 7. `tests/test_basic.cpp`
+## 8. `tests/test_basic.cpp`
 
 A tiny `CHECK` macro (no framework). It tests:
 
@@ -259,19 +305,32 @@ A tiny `CHECK` macro (no framework). It tests:
 10. Link model: exact latency and packet count for a known message, loss 1 never delivers, deadline decides usability.
 11. Fusion: an object seen by a sender but barely by the ego car is detected with a good link, not with a dead one; payload and fused-cloud sizes; same seed gives the same network outcome.
 12. Evidence: 50 points in one voxel count once; two partial views reach the threshold together (early fusion) but not separately (late fusion).
+13. PLY reader: writes a file with `writePLY` and reads it back bit for bit; reads a hand-written ASCII PLY with an extra `red` property and no `instance`.
+14. Dataset: writes a tiny dataset (2 sensors, ego rotated 90 degrees, one object plus the ego vehicle) into the temp folder and checks what `loadDataset` returns, including the recovered sensor-frame position, and that `coordinates local` is refused.
 
 ---
 
-## 8. `CMakeLists.txt`
+## 9. `CMakeLists.txt`
 
-- `lidarcore`: static library from `scene.cpp`, `lidar.cpp` and `v2x.cpp`.
+- `lidarcore`: static library from `scene.cpp`, `lidar.cpp`, `v2x.cpp` and `dataset.cpp`.
 - `lidarsim`: the executable (`main.cpp`) linked to `lidarcore`.
 - `test_basic`: the tests, also linked to `lidarcore`.
 - No optimisation flag is forced; the build type decides (use Release for experiments).
 
 ---
 
-## 9. How to extend it
+## 10. `tools/plot_results.py`
+
+A standalone Python script (only `matplotlib` needed). `read_csv` turns each CSV row into a dict of numbers.
+`plot_sweep` groups `sweep.csv` rows by voxel size and draws one line per voxel size (fixed colour order plus a
+different marker shape each, so the figures also work in black-and-white print), with ego / late / ideal as grey
+reference lines labelled at the right edge (they do not depend on the voxel size). It also draws the on-time share and
+one recall-vs-data-rate point per voxel size at the highest bandwidth. `plot_frames` draws `v2x.csv` over time.
+`save` writes each figure as PNG (viewing) and PDF (LaTeX papers).
+
+---
+
+## 11. How to extend it
 
 **Add a sensor preset:** in `lidar.cpp` add a function like `hdl64e()` with your elevations, steps, range and noise; add its name to `byName()`; add the declaration in `lidar.h`; list it in the `--sensor` help text.
 
@@ -285,4 +344,6 @@ A tiny `CHECK` macro (no framework). It tests:
 
 **Add a new fusion method:** write another block in `evaluateFrame` next to the early and late ones, add its detection count to `V2XResult`, then add the column to `v2x.csv` and `sweep.csv` in `main.cpp`.
 
-**Add another sender:** add its pose and scan in `generateDemo`, store its cloud in `FrameData`, and push it into `FrameInput::senders` in `runV2X` and `runSweep` (and into the precomputed arrays there).
+**Add another sender to the demo:** add its name, pose and scan in `generateDemo` (`fd.names`, `fd.poses`, `fd.clouds`). The V2X runners pick up every sensor after index 0 automatically. In Unreal, just add another LidarSim Sensor with the next id.
+
+**Bring in data from another tool:** write the dataset folder files (section "Dataset format" in `DOCS.md`) and run `lidarsim --input`. Nothing in C++ needs to change.

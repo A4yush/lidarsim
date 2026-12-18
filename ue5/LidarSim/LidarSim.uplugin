@@ -1,0 +1,19 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "0.4.0",
+  "FriendlyName": "LidarSim",
+  "Description": "Ray-cast spinning lidar sensors and a recorder that writes the lidarsim dataset format (V2X cooperative perception research).",
+  "Category": "Simulation",
+  "CreatedBy": "A4yush",
+  "CreatedByURL": "https://github.com/A4yush/lidarsim",
+  "CanContainContent": false,
+  "IsBetaVersion": true,
+  "Modules": [
+    {
+      "Name": "LidarSim",
+      "Type": "Runtime",
+      "LoadingPhase": "Default"
+    }
+  ]
+}

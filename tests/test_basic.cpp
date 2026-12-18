@@ -6,6 +6,9 @@
 #include "../src/lidar.h"
 #include "../src/scene.h"
 #include "../src/v2x.h"
+#include "../src/dataset.h"
+#include "../src/io.h"
+#include <filesystem>
 
 using namespace lidarsim;
 
@@ -271,6 +274,72 @@ int main() {
         // ego alone: 6 voxels, sender alone: 7 voxels, union of voxels 0..9 = 10 -> only early fusion detects it
         CHECK(res.detEgo == 0 && res.detLate == 0 && res.detEarly == 1 && res.detIdeal == 1,
               "evidence: two partial views together reach the threshold (early fusion), late fusion cannot");
+    }
+    // 13. PLY round trip: what writePLY writes, readPLY reads back exactly.
+    {
+        namespace fs = std::filesystem;
+        fs::path dir = fs::temp_directory_path() / "lidarsim_test_ply";
+        fs::create_directories(dir);
+        std::vector<Point> pts(3);
+        for (int i = 0; i < 3; ++i) {
+            pts[i] = Point{};
+            pts[i].world = {1.5f * i, -2.25f, 0.125f * i};
+            pts[i].intensity = 0.25f * i;
+            pts[i].sensor = 2;
+            pts[i].label = static_cast<uint8_t>(i);
+            pts[i].instance = i == 1 ? -1 : 40 + i;
+        }
+        writePLY((dir / "a.ply").string(), pts, false);
+        auto back = readPLY((dir / "a.ply").string());
+        bool same = back.size() == 3;
+        for (size_t i = 0; same && i < 3; ++i)
+            same = back[i].world.x == pts[i].world.x && back[i].world.y == pts[i].world.y &&
+                   back[i].world.z == pts[i].world.z && back[i].intensity == pts[i].intensity &&
+                   back[i].sensor == 2 && back[i].label == pts[i].label && back[i].instance == pts[i].instance;
+        CHECK(same, "PLY: binary write/read round trip is exact");
+        FILE* f = std::fopen((dir / "b.ply").string().c_str(), "w");
+        std::fprintf(f, "ply\nformat ascii 1.0\nelement vertex 2\nproperty double x\nproperty double y\n"
+                        "property double z\nproperty uchar red\nend_header\n1 2 3 255\n4 5 6 0\n");
+        std::fclose(f);
+        auto asc = readPLY((dir / "b.ply").string(), 7);
+        CHECK(asc.size() == 2 && asc[1].world.z == 6.0f && asc[1].instance == -1 && asc[0].sensor == 7,
+              "PLY: ASCII file with extra and missing properties");
+    }
+    // 14. Dataset folder: two sensors, one object, ego vehicle excluded, sensor frame recovered from the pose.
+    {
+        namespace fs = std::filesystem;
+        fs::path dir = fs::temp_directory_path() / "lidarsim_test_dataset";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        auto put = [&](const char* name, const char* text) {
+            FILE* f = std::fopen((dir / name).string().c_str(), "w");
+            std::fputs(text, f);
+            std::fclose(f);
+        };
+        put("dataset.txt", "format lidarsim-dataset\nversion 1\nsource test\nrate_hz 20\ncoordinates world\nego_instance 7\n");
+        put("poses.csv", "frame,sensor_id,name,x,y,z,yaw_deg,pitch_deg,roll_deg\n"
+                         "0,0,car,10,0,2,90,0,0\n0,1,rsu,0,5,6,0,0,0\n");
+        put("gt_boxes.csv", "frame,instance,name,class,cx,cy,cz,length,width,height,yaw_deg\n"
+                            "0,7,me,car,10,0,1,4,2,1.5,90\n0,9,bike,cyclist,10,8,1,2,1,1.6,0\n");
+        std::vector<Point> a(1), b(2);
+        a[0] = Point{}; a[0].world = {10, 3, 2}; a[0].instance = 9;
+        b[0] = Point{}; b[0].world = {10, 8, 1}; b[0].instance = 9;
+        b[1] = Point{}; b[1].world = {1, 5, 0}; b[1].instance = -1;
+        writePLY((dir / "frame_0000_car.ply").string(), a, false);
+        writePLY((dir / "frame_0000_rsu.ply").string(), b, false);
+        Dataset ds = loadDataset(dir.string());
+        bool ok = ds.frames.size() == 1 && ds.rateHz == 20.0f && ds.frames[0].clouds.size() == 2 &&
+                  ds.frames[0].objects.size() == 1 && ds.frames[0].objects[0].instance == 9 &&
+                  ds.frames[0].clouds[1].size() == 2;
+        CHECK(ok, "dataset: frames, sensors and objects (ego vehicle excluded) are loaded");
+        // Ego at (10,0,2) facing +y (yaw 90): the point (10,3,2) is 3 m straight ahead in the sensor frame.
+        const Point& p = ds.frames[0].clouds[0][0];
+        CHECK(ok && std::fabs(p.local.x - 3.0f) < 1e-4f && std::fabs(p.local.y) < 1e-4f && std::fabs(p.range - 3.0f) < 1e-4f,
+              "dataset: sensor-frame position and range recovered from the pose");
+        bool threw = false;
+        put("dataset.txt", "coordinates local\n");
+        try { loadDataset(dir.string()); } catch (const std::exception&) { threw = true; }
+        CHECK(threw, "dataset: sensor-frame (local) recordings are rejected");
     }
     std::printf("%s\n", failures ? "SOME TESTS FAILED" : "ALL TESTS PASSED");
     return failures ? 1 : 0;

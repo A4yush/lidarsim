@@ -1,8 +1,57 @@
+# Build output
 build/
+build*/
 out/
 out*/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+*.obj
+*.o
+*.a
+*.lib
+*.exe
+*.pdb
+*.ilk
+*.exp
+
+# Visual Studio / VS Code / CLion
 .vs/
-*.ply
+.vscode/
+.idea/
 CppProperties.json
-task.vs.json
+tasks.vs.json
 launch.vs.json
+CMakeSettings.json
+*.user
+*.suo
+*.sdf
+*.VC.db
+*.VC.opendb
+
+# Generated data (can be recreated by running lidarsim)
+*.ply
+*.pcd
+*.bin
+
+# OS files
+Thumbs.db
+.DS_Store
+desktop.ini
+
+# Unreal Engine (plugin build output, when the plugin sits inside a project)
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+*.sln
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Generated figures
+plots/

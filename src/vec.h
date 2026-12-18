@@ -37,6 +37,13 @@ struct Mat3 {
                 m[1][0] * v.x + m[1][1] * v.y + m[1][2] * v.z,
                 m[2][0] * v.x + m[2][1] * v.y + m[2][2] * v.z};
     }
+    // For a rotation matrix the transpose is the inverse.
+    Mat3 transposed() const {
+        Mat3 t;
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) t.m[i][j] = m[j][i];
+        return t;
+    }
 };
 
 inline Mat3 operator*(const Mat3& a, const Mat3& b) {
